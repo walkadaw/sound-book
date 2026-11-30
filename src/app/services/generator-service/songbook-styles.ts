@@ -20,7 +20,7 @@ export const TOC_COLUMN_GAP = 339;
 export const TOC_COLUMN_WIDTH = (BODY_WIDTH - TOC_COLUMN_GAP) / 2;
 
 /** Family names as the embedded font files call themselves */
-export const FONTS = { text: 'Arsenal', heading: 'Exo 2 SemiBold', chords: 'DejaVu Math TeX Gyre' };
+export const FONTS = { text: 'Arsenal', heading: 'Exo 2 Semi Bold Extended', chords: 'DejaVu Math TeX Gyre' };
 
 export const TEXT_SIZE = 26;
 /**

@@ -13,7 +13,7 @@ const FONT_FILES: { family: string; style: FontStyle; file: string }[] = [
   { family: FONTS.text, style: 'bold', file: 'Arsenal-Bold.ttf' },
   { family: FONTS.text, style: 'italic', file: 'Arsenal-Italic.ttf' },
   { family: FONTS.text, style: 'boldItalic', file: 'Arsenal-BoldItalic.ttf' },
-  { family: FONTS.heading, style: 'regular', file: 'Exo2-SemiBold.ttf' },
+  { family: FONTS.heading, style: 'regular', file: 'Exo2-SemiBold-Extended.ttf' },
   { family: FONTS.chords, style: 'regular', file: 'DejaVuMathTeXGyre.ttf' },
 ];
 const FACE: Record<FontStyle, FontFaceDescriptors> = {
