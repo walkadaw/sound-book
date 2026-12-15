@@ -15,7 +15,6 @@ import {
   joinRemoteRoom,
   RelayControl,
   relayControl,
-  remoteSelfId,
 } from '../../services/remote-control/remote-transport';
 import { verifyHostProof } from '../../services/remote-control/host-key';
 import { LiturgyStatus } from '../../interfaces/liturgy';
@@ -86,10 +85,9 @@ export class RemoteSession implements ProgramControl {
     this.failed.set(false);
 
     let relays: RelayControl;
-    let selfId: string;
 
     try {
-      [relays, selfId] = await Promise.all([relayControl(), remoteSelfId()]);
+      relays = await relayControl();
     } catch {
       this.failed.set(true);
       return;
@@ -101,7 +99,7 @@ export class RemoteSession implements ProgramControl {
           () => joinRemoteRoom(roomId),
           deviceToken(roomId),
           relays,
-          (nonce, proof) => verifyHostProof(roomId, nonce, selfId, proof),
+          (nonce, proof, selfId) => verifyHostProof(roomId, nonce, selfId, proof),
         ),
       );
     }

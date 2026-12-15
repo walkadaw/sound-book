@@ -132,23 +132,60 @@ describe('closing the tab', () => {
 });
 
 describe('TrysteroHostTransport and TrysteroClientTransport', () => {
+  type MessageHandler = (data: unknown, context: { peerId: string }) => void | Promise<void>;
+  type PeerHandler = (context: { peerId: string }) => void;
+
   interface FakeAction {
     send: ReturnType<typeof vi.fn>;
-    onMessage: ((data: unknown, context: { peerId: string }) => void | Promise<void>) | null;
+    onMessage: ((handler: MessageHandler) => void) & MessageHandler;
   }
 
   const fakeRoom = () => {
     const actions = new Map<string, FakeAction>();
+    let joinHandler: PeerHandler | null = null;
+    let leaveHandler: PeerHandler | null = null;
+
+    // Позволяет коду вызывать room.onPeerJoin(cb, opts), а тестам — room.onPeerJoin('peer-id')
+    const onPeerJoin = Object.assign(
+      vi.fn((arg: PeerHandler | string) => {
+        if (typeof arg === 'function') joinHandler = arg;
+        else joinHandler?.({ peerId: arg });
+      }),
+      { get handler() { return joinHandler; } }
+    );
+
+    const onPeerLeave = Object.assign(
+      vi.fn((arg: PeerHandler | string) => {
+        if (typeof arg === 'function') leaveHandler = arg;
+        else leaveHandler?.({ peerId: arg });
+      }),
+      { get handler() { return leaveHandler; } }
+    );
+
     const room = {
       makeAction: (name: string) => {
-        const action: FakeAction = { send: vi.fn(() => Promise.resolve()), onMessage: null };
+        let handler: MessageHandler | null = null;
+        // Позволяет коду вызывать action.onMessage(cb), а тестам — action.onMessage(data, ctx)
+        const onMessage = vi.fn((arg1: unknown, arg2?: { peerId: string }) => {
+          if (typeof arg1 === 'function' && arg2 === undefined) {
+            handler = arg1 as MessageHandler;
+            return;
+          }
+          return handler?.(arg1, arg2!);
+        }) as unknown as FakeAction['onMessage'];
+
+        const action: FakeAction = {
+          send: vi.fn(() => Promise.resolve()),
+          onMessage,
+        };
         actions.set(name, action);
         return action;
       },
       leave: vi.fn(() => Promise.resolve()),
       ping: vi.fn(() => Promise.resolve(5)),
-      onPeerJoin: null as ((peerId: string) => void) | null,
-      onPeerLeave: null as ((peerId: string) => void) | null,
+      getSelf: vi.fn(() => Promise.resolve({ peerId: 'self-peer-id' })),
+      onPeerJoin,
+      onPeerLeave,
     };
 
     return { room, actions, asRoom: room as unknown as Room };

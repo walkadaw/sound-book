@@ -2,7 +2,14 @@ import { Signal, computed, signal } from '@angular/core';
 import { Observable, Subject } from 'rxjs';
 import type { MessageAction, Room } from 'trystero';
 import { HostProof, newNonce } from './host-key';
-import { ConnectionStatus, RemoteCommand, RemoteState, RemoteUpdate, applyUpdate, withoutProgram } from './remote-control';
+import {
+  ConnectionStatus,
+  RemoteCommand,
+  RemoteState,
+  RemoteUpdate,
+  applyUpdate,
+  withoutProgram,
+} from './remote-control';
 
 /** The presentation's end of one way to reach remotes. */
 export interface HostTransport {
@@ -201,6 +208,14 @@ export class ChannelClientTransport implements ClientTransport {
 }
 
 /**
+ * Since trystero 0.27 a message to a peer that is not connected (any more) is rejected. Whoever sends one of
+ * these has nothing to do about it, so the rejection is dropped instead of ending up unhandled.
+ */
+function quietly(sent: Promise<unknown>): void {
+  sent.catch<undefined>(() => undefined);
+}
+
+/**
  * One remote on another device, over WebRTC. Anyone who sees the QR code on a projected screen can join the room,
  * so the room belongs to the first device that introduces itself: only that device controls the presentation,
  * and only it may come back after its connection dropped. The others are told it is taken and see nothing of it.
@@ -234,27 +249,28 @@ export class TrysteroHostTransport implements HostTransport {
     const answeredAt = new Map<string, number>();
 
     // Anyone who saw the code may ask; signing on every message would let one peer keep the laptop busy.
-    room.makeAction<string>(CHALLENGE).onMessage = async (nonce, { peerId }) => {
+    room.makeAction<string>(CHALLENGE).onMessage(async (nonce, { peerId }) => {
       if (Date.now() - (answeredAt.get(peerId) ?? 0) < CHALLENGE_EVERY_MS) {
         return;
       }
 
       answeredAt.set(peerId, Date.now());
-      proof.send(await prove(nonce, peerId), { target: peerId });
-    };
-    room.makeAction<string>(HELLO).onMessage = (token, { peerId }) => this.hello(token, peerId);
-    room.makeAction<RemoteCommand>(COMMAND).onMessage = (command, { peerId }) => {
+      // the asker may be gone by the time the proof is signed
+      quietly(proof.send(await prove(nonce, peerId), { target: peerId }));
+    });
+    room.makeAction<string>(HELLO).onMessage((token, { peerId }) => this.hello(token, peerId));
+    room.makeAction<RemoteCommand>(COMMAND).onMessage((command, { peerId }) => {
       if (peerId === this.controller()) {
         this.commands.next(command);
       }
-    };
-    room.onPeerLeave = (peerId) => {
+    });
+    room.onPeerLeave(({ peerId }) => {
       answeredAt.delete(peerId);
 
       if (peerId === this.controller()) {
         this.controller.set(null);
       }
-    };
+    });
   }
 
   broadcast(state: RemoteState) {
@@ -262,14 +278,16 @@ export class TrysteroHostTransport implements HostTransport {
     const update = this.last.update(state);
 
     if (controller) {
-      this.stateAction.send(update, { target: controller });
+      quietly(this.stateAction.send(update, { target: controller }));
     }
   }
 
   /** Tells the device it was disconnected on purpose, so it stops trying to come back. */
   close() {
     const controller = this.controller();
-    const told = controller ? this.closedAction.send(null, { target: controller }) : Promise.resolve();
+    const told = controller
+      ? this.closedAction.send(null, { target: controller }).catch<undefined>(() => undefined)
+      : Promise.resolve();
 
     // a device that is gone cannot answer, so the room is left after a moment anyway
     Promise.race([told, new Promise((resolve) => setTimeout(resolve, 1000))]).finally(() => this.room.leave());
@@ -283,7 +301,7 @@ export class TrysteroHostTransport implements HostTransport {
     }
 
     if (token !== this.ownerToken) {
-      this.busyAction.send(null, { target: peerId });
+      quietly(this.busyAction.send(null, { target: peerId }));
       return;
     }
 
@@ -293,7 +311,7 @@ export class TrysteroHostTransport implements HostTransport {
     const state = this.last.get();
 
     if (state) {
-      this.stateAction.send(state, { target: peerId });
+      quietly(this.stateAction.send(state, { target: peerId }));
     }
   }
 }
@@ -327,6 +345,8 @@ export class TrysteroClientTransport implements ClientTransport {
   private droppedAt = Date.now();
   private enteredAt = 0;
   private joining?: Promise<void>;
+  // Every room left and not yet gone: trystero 0.27 throws when asked to join a room it is still leaving.
+  private leaving: Promise<void> = Promise.resolve();
   private retryTimer: ReturnType<typeof setInterval>;
   // closed here, or disconnected by the presentation: nothing to come back to
   private ended = false;
@@ -338,7 +358,7 @@ export class TrysteroClientTransport implements ClientTransport {
     private join: () => Promise<Room>,
     private token: string,
     private relays: RelayControl,
-    private verify: (nonce: string, proof: HostProof) => Promise<boolean>,
+    private verify: (nonce: string, proof: HostProof, selfId: string) => Promise<boolean>,
   ) {
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     this.retryTimer = setInterval(() => this.retry(), RETRY_EVERY_MS);
@@ -346,8 +366,8 @@ export class TrysteroClientTransport implements ClientTransport {
   }
 
   send(command: RemoteCommand) {
-    if (this.hostId) {
-      this.commandAction?.send(command, { target: this.hostId });
+    if (this.hostId && this.commandAction) {
+      quietly(this.commandAction.send(command, { target: this.hostId }));
     }
   }
 
@@ -363,7 +383,7 @@ export class TrysteroClientTransport implements ClientTransport {
 
   close() {
     this.stop();
-    this.room?.leave();
+    this.leave(this.room);
     this.states.complete();
   }
 
@@ -442,7 +462,7 @@ export class TrysteroClientTransport implements ClientTransport {
   // Out of the room, so that the library stops announcing and a late answer cannot contradict the status.
   private giveUp() {
     this.connection.set('lost');
-    this.room?.leave();
+    this.leave(this.room);
     this.room = undefined;
   }
 
@@ -456,15 +476,24 @@ export class TrysteroClientTransport implements ClientTransport {
     this.joining ??= this.enter().finally(() => (this.joining = undefined));
   }
 
+  /** Leaving takes a moment, and a room cannot be joined again before it is over. */
+  private leave(room?: Room) {
+    if (room) {
+      const left = room.leave().catch<undefined>(() => undefined);
+
+      this.leaving = Promise.all([this.leaving, left]).then<undefined>(() => undefined);
+    }
+  }
+
   private async enter() {
-    // the library hands back the same room until the old one is fully left
-    await this.room?.leave();
+    this.leave(this.room);
     this.room = undefined;
+    await this.leaving;
 
     const room = await this.join();
 
     if (this.ended || this.connection() === 'lost') {
-      room.leave();
+      this.leave(room);
       return;
     }
 
@@ -478,30 +507,32 @@ export class TrysteroClientTransport implements ClientTransport {
     const nonces = new Map<string, string>();
     const fromHost = (peerId: string) => this.room === room && peerId === this.trusted;
 
-    room.makeAction<HostProof>(PROOF).onMessage = async (proof, { peerId }) => {
+    room.makeAction<HostProof>(PROOF).onMessage(async (proof, { peerId }) => {
       const nonce = nonces.get(peerId);
 
       nonces.delete(peerId);
 
-      if (nonce && (await this.verify(nonce, proof)) && this.room === room) {
+      // the presentation sees the peer id of this very room, so that is the one to check the proof against
+      if (nonce && (await this.verify(nonce, proof, (await room.getSelf()).peerId)) && this.room === room) {
         this.trusted = peerId;
-        hello.send(this.token, { target: peerId });
+        quietly(hello.send(this.token, { target: peerId }));
       }
-    };
-    room.makeAction<null>(BUSY).onMessage = (_, { peerId }) => {
+    });
+    room.makeAction<null>(BUSY).onMessage((_, { peerId }) => {
       if (fromHost(peerId)) {
         this.connection.set('busy');
       }
-    };
-    room.makeAction<null>(CLOSED).onMessage = (_, { peerId }) => {
+    });
+    room.makeAction<null>(CLOSED).onMessage((_, { peerId }) => {
       if (fromHost(peerId)) {
         this.stop();
         this.hostId = undefined;
         this.connection.set('closed');
-        room.leave();
+        this.leave(room);
+        this.room = undefined;
       }
-    };
-    room.makeAction<RemoteUpdate>(STATE).onMessage = (update, { peerId }) => {
+    });
+    room.makeAction<RemoteUpdate>(STATE).onMessage((update, { peerId }) => {
       const state = fromHost(peerId) ? applyUpdate(this.current, update) : null;
 
       if (state) {
@@ -510,15 +541,19 @@ export class TrysteroClientTransport implements ClientTransport {
         this.connection.set('connected');
         this.states.next(state);
       }
-    };
-    // Every peer is asked to prove it is the presentation; the others cannot answer.
-    room.onPeerJoin = (peerId) => {
-      const nonce = newNonce();
+    });
+    // Every peer is asked to prove it is the presentation; the others cannot answer. Since trystero 0.27 a listener
+    // hears only the joins that come after it, so the peers that are in the room already are replayed to it.
+    room.onPeerJoin(
+      ({ peerId }) => {
+        const nonce = newNonce();
 
-      nonces.set(peerId, nonce);
-      challenge.send(nonce, { target: peerId });
-    };
-    room.onPeerLeave = (peerId) => {
+        nonces.set(peerId, nonce);
+        quietly(challenge.send(nonce, { target: peerId }));
+      },
+      { replay: true },
+    );
+    room.onPeerLeave(({ peerId }) => {
       nonces.delete(peerId);
 
       if (peerId === this.trusted) {
@@ -528,7 +563,7 @@ export class TrysteroClientTransport implements ClientTransport {
       if (peerId === this.hostId) {
         this.drop();
       }
-    };
+    });
   }
 }
 
@@ -541,13 +576,17 @@ export async function joinRemoteRoom(roomId: string): Promise<Room> {
   return joinRoom({ appId: APP_ID, password: roomId }, roomId);
 }
 
-/** This page's peer id, as the other peers see it. */
-export async function remoteSelfId(): Promise<string> {
-  return (await import('trystero')).selfId;
-}
-
 export async function relayControl(): Promise<RelayControl> {
-  const { pauseRelayReconnection, resumeRelayReconnection } = await import('trystero');
+  const { setRelayConnectivity } = await import('trystero');
 
-  return { pause: pauseRelayReconnection, resume: resumeRelayReconnection };
+  // 'offline' closes the relay sockets and holds them; 'auto' follows the browser's connection again and brings
+  // back the sockets that were held
+  return {
+    pause: () => {
+      setRelayConnectivity('offline');
+    },
+    resume: () => {
+      setRelayConnectivity('auto');
+    },
+  };
 }
