@@ -19,6 +19,10 @@ export function replaceSimilarChars(str: string): string {
   return str.replace(REPLACE_SIMILAR_CHAR_REGEXP, (char) => REPLACE_SIMILAR_CHAR[char.toLowerCase()]);
 }
 
+export function stripPunctuation(str: string): string {
+  return str.replace(/[^\p{L}\p{N}'’ʼ\s]/gu, ' ');
+}
+
 /** Builds a snippet of a fixed length that contains the longest match Fuse found in the given key of the text. */
 export function getMatchSnippet(
   matches: readonly FuseResultMatch[] | undefined,
